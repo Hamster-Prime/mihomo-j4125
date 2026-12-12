@@ -23,6 +23,7 @@ env:
   CORE_NAME: "mihomo-linux-amd64-v2"
   UPSTREAM_REPOSITORY: "TanakaLun/mihomo"
   UPSTREAM_BRANCH: "Alpha"
+  UPSTREAM_RELEASE_REPOSITORY: "MetaCubeX/mihomo"
 
 jobs:
   weekly-j4125:
@@ -47,6 +48,7 @@ jobs:
           git fetch --prune --tags origin "${UPSTREAM_BRANCH}"
 
           stable_tag="$(git describe --tags --abbrev=0 "origin/${UPSTREAM_BRANCH}")"
+          core_version="$(gh api "repos/${UPSTREAM_RELEASE_REPOSITORY}/releases/latest" --jq .tag_name)"
           git switch --detach "$stable_tag"
 
           exact_tag="$(git describe --tags --exact-match HEAD)"
@@ -57,16 +59,29 @@ jobs:
 
           stable_commit="$(git rev-parse HEAD)"
           release_tag="${stable_tag}-J4125"
-          package_name="${CORE_NAME}-${release_tag}.gz"
+          core_version="${core_version#v}"
+          package_name="${CORE_NAME}-v${core_version}.gz"
 
+          needs_update=true
           if gh release view "${release_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Release ${release_tag} already exists; skipping build." >&2
+            release_body="$(gh release view "${release_tag}" --repo "${GITHUB_REPOSITORY}" --json body --jq .body)"
+            if
+              grep -q "STABLE_COMMIT=${stable_commit}" <<<"${release_body}" &&
+              grep -q "CORE_VERSION=v${core_version}" <<<"${release_body}"
+            then
+              needs_update=false
+            fi
+          fi
+
+          if [ "${needs_update}" = "false" ]; then
+            echo "Release ${release_tag} already matches upstream commit ${stable_commit}; skipping build." >&2
             echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           echo "skip=false" >> "$GITHUB_OUTPUT"
           echo "stable_tag=${stable_tag}" >> "$GITHUB_OUTPUT"
+          echo "core_version=v${core_version}" >> "$GITHUB_OUTPUT"
           echo "stable_commit=${stable_commit}" >> "$GITHUB_OUTPUT"
           echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
           echo "package_name=${package_name}" >> "$GITHUB_OUTPUT"
@@ -106,7 +121,7 @@ jobs:
           go build \
             -tags "${BUILD_TAGS}" \
             -trimpath \
-            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${{ steps.resolve.outputs.release_tag }}' \
+            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${{ steps.resolve.outputs.core_version }}' \
                       -X 'github.com/metacubex/mihomo/constant.BuildTime=${build_time}' \
                       -s -w -buildid=" \
             -o "dist/${CORE_NAME}" \
@@ -118,6 +133,7 @@ jobs:
         run: |
           set -euo pipefail
           release_tag="${{ steps.resolve.outputs.release_tag }}"
+          core_version="${{ steps.resolve.outputs.core_version }}"
           package_name="${{ steps.resolve.outputs.package_name }}"
 
           cp "dist/${CORE_NAME}" "package/${CORE_NAME}"
@@ -127,7 +143,7 @@ jobs:
           )
           mv "package/${CORE_NAME}.gz" "dist/${package_name}"
 
-          printf '%s\n' "${release_tag}" > dist/version.txt
+          printf '%s\n' "${core_version}" > dist/version.txt
           (
             cd dist
             sha256sum "${CORE_NAME}" "${package_name}" > checksums.txt
@@ -139,6 +155,7 @@ jobs:
         run: |
           set -euo pipefail
           release_tag="${{ steps.resolve.outputs.release_tag }}"
+          core_version="${{ steps.resolve.outputs.core_version }}"
           core="dist/${CORE_NAME}"
           package="dist/${{ steps.resolve.outputs.package_name }}"
 
@@ -150,11 +167,11 @@ jobs:
           go version -m "${core}" | grep -q 'GOAMD64=v2'
           go version -m "${core}" | grep -q 'CGO_ENABLED=0'
           go version -m "${core}" | grep -q -- '-tags=with_gvisor,with_ebpf'
-          grep -a -F "${release_tag}" "${core}" >/dev/null
+          grep -a -F "${core_version}" "${core}" >/dev/null
           grep -a -F "${BUILD_TIME}" "${core}" >/dev/null
 
           expected_version="$(tr -d '\r\n' < dist/version.txt)"
-          [ "${expected_version}" = "${release_tag}" ]
+          [ "${expected_version}" = "${core_version}" ]
           (cd dist && sha256sum --check checksums.txt)
 
       - name: Create release
@@ -166,13 +183,16 @@ jobs:
           set -euo pipefail
           stable_tag="${{ steps.resolve.outputs.stable_tag }}"
           stable_commit="${{ steps.resolve.outputs.stable_commit }}"
+          core_version="${{ steps.resolve.outputs.core_version }}"
           release_tag="${{ steps.resolve.outputs.release_tag }}"
+          legacy_package_name="${CORE_NAME}-${release_tag}.gz"
           package_name="${{ steps.resolve.outputs.package_name }}"
 
           cat > notes.md <<EOF
           ## J4125 stable build
 
           - Stable tag: \`${stable_tag}\`
+          - Core version: \`${core_version}\`
           - Release tag: \`${release_tag}\`
           - Upstream commit: \`${stable_commit}\`
           - Build time: \`${BUILD_TIME}\` (Asia/Shanghai)
@@ -180,15 +200,41 @@ jobs:
           - Build tags: \`with_gvisor with_ebpf\`
 
           The bundled updater now points to \`${GITHUB_REPOSITORY}\`.
+          STABLE_COMMIT=${stable_commit}
+          CORE_VERSION=${core_version}
           EOF
 
-          gh release create "${release_tag}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --target "${GITHUB_SHA}" \
-            --title "${release_tag}" \
-            --notes-file notes.md \
-            --latest \
-            "dist/${package_name}" \
-            "dist/${CORE_NAME}" \
-            dist/version.txt \
-            dist/checksums.txt
+          if gh release view "${release_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            if
+              gh release view "${release_tag}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' |
+                grep -Fx "${legacy_package_name}"
+            then
+              gh release delete-asset "${release_tag}" "${legacy_package_name}" \
+                --repo "${GITHUB_REPOSITORY}" \
+                --yes
+            fi
+            gh release edit "${release_tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${release_tag}" \
+              --notes-file notes.md \
+              --latest
+            gh release upload "${release_tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber \
+              "dist/${package_name}" \
+              "dist/${CORE_NAME}" \
+              dist/version.txt \
+              dist/checksums.txt
+          else
+            gh release create "${release_tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${release_tag}" \
+              --notes-file notes.md \
+              --latest \
+              "dist/${package_name}" \
+              "dist/${CORE_NAME}" \
+              dist/version.txt \
+              dist/checksums.txt
+          fi
