@@ -1,0 +1,194 @@
+name: Weekly J4125 Release
+
+on:
+  schedule:
+    # Monday 00:30 UTC = Monday 08:30 Asia/Shanghai.
+    - cron: "30 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weekly-j4125-release
+  cancel-in-progress: false
+
+env:
+  GO_VERSION: "1.26"
+  CGO_ENABLED: "0"
+  GOOS: linux
+  GOARCH: amd64
+  GOAMD64: v2
+  BUILD_TAGS: "with_gvisor with_ebpf"
+  CORE_NAME: "mihomo-linux-amd64-v2"
+  UPSTREAM_REPOSITORY: "TanakaLun/mihomo"
+  UPSTREAM_BRANCH: "Alpha"
+
+jobs:
+  weekly-j4125:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout upstream Alpha
+        uses: actions/checkout@v6
+        with:
+          repository: TanakaLun/mihomo
+          ref: Alpha
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve latest tagged commit
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git fetch --prune --tags origin "${UPSTREAM_BRANCH}"
+
+          stable_tag="$(git describe --tags --abbrev=0 "origin/${UPSTREAM_BRANCH}")"
+          git switch --detach "$stable_tag"
+
+          exact_tag="$(git describe --tags --exact-match HEAD)"
+          if [ "${exact_tag}" != "${stable_tag}" ]; then
+            echo "resolved tag mismatch: ${stable_tag} != ${exact_tag}" >&2
+            exit 1
+          fi
+
+          stable_commit="$(git rev-parse HEAD)"
+          release_tag="${stable_tag}-J4125"
+          package_name="${CORE_NAME}-${release_tag}.gz"
+
+          if gh release view "${release_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "Release ${release_tag} already exists; skipping build." >&2
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "stable_tag=${stable_tag}" >> "$GITHUB_OUTPUT"
+          echo "stable_commit=${stable_commit}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+          echo "package_name=${package_name}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        if: steps.resolve.outputs.skip != 'true'
+        with:
+          go-download-base-url: "https://github.com/MetaCubeX/go/releases/download/build"
+          go-version: ${{ env.GO_VERSION }}
+
+      - name: Point core updater to this repository
+        if: steps.resolve.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i "s|github\.com/MetaCubeX/mihomo|github.com/${GITHUB_REPOSITORY}|g" \
+            component/updater/update_core.go
+          grep -q "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/" \
+            component/updater/update_core.go
+          grep -q "https://github.com/${GITHUB_REPOSITORY}/releases/download/Prerelease-Alpha/" \
+            component/updater/update_core.go
+
+      - name: Build J4125 kernel
+        if: steps.resolve.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist package
+
+          build_time="$(TZ=Asia/Shanghai date +%Y-%m-%dT%H:%M:%S%:z)"
+          echo "BUILD_TIME=${build_time}" >> "$GITHUB_ENV"
+
+          CGO_ENABLED=0 \
+          GOOS=linux \
+          GOARCH=amd64 \
+          GOAMD64=v2 \
+          go build \
+            -tags "${BUILD_TAGS}" \
+            -trimpath \
+            -ldflags "-X 'github.com/metacubex/mihomo/constant.Version=${{ steps.resolve.outputs.release_tag }}' \
+                      -X 'github.com/metacubex/mihomo/constant.BuildTime=${build_time}' \
+                      -s -w -buildid=" \
+            -o "dist/${CORE_NAME}" \
+            .
+
+      - name: Package updater asset
+        if: steps.resolve.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_tag="${{ steps.resolve.outputs.release_tag }}"
+          package_name="${{ steps.resolve.outputs.package_name }}"
+
+          cp "dist/${CORE_NAME}" "package/${CORE_NAME}"
+          (
+            cd package
+            gzip "${CORE_NAME}"
+          )
+          mv "package/${CORE_NAME}.gz" "dist/${package_name}"
+
+          printf '%s\n' "${release_tag}" > dist/version.txt
+          (
+            cd dist
+            sha256sum "${CORE_NAME}" "${package_name}" > checksums.txt
+          )
+
+      - name: Verify build
+        if: steps.resolve.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_tag="${{ steps.resolve.outputs.release_tag }}"
+          core="dist/${CORE_NAME}"
+          package="dist/${{ steps.resolve.outputs.package_name }}"
+
+          file "${core}" | grep -q 'ELF 64-bit LSB.*x86-64'
+          gzip -t "${package}"
+
+          go version -m "${core}" | grep -q 'GOOS=linux'
+          go version -m "${core}" | grep -q 'GOARCH=amd64'
+          go version -m "${core}" | grep -q 'GOAMD64=v2'
+          go version -m "${core}" | grep -q 'CGO_ENABLED=0'
+          go version -m "${core}" | grep -q -- '-tags=with_gvisor,with_ebpf'
+          grep -a -F "${release_tag}" "${core}" >/dev/null
+          grep -a -F "${BUILD_TIME}" "${core}" >/dev/null
+
+          expected_version="$(tr -d '\r\n' < dist/version.txt)"
+          [ "${expected_version}" = "${release_tag}" ]
+          (cd dist && sha256sum --check checksums.txt)
+
+      - name: Create release
+        if: steps.resolve.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          stable_tag="${{ steps.resolve.outputs.stable_tag }}"
+          stable_commit="${{ steps.resolve.outputs.stable_commit }}"
+          release_tag="${{ steps.resolve.outputs.release_tag }}"
+          package_name="${{ steps.resolve.outputs.package_name }}"
+
+          cat > notes.md <<EOF
+          ## J4125 stable build
+
+          - Stable tag: \`${stable_tag}\`
+          - Release tag: \`${release_tag}\`
+          - Upstream commit: \`${stable_commit}\`
+          - Build time: \`${BUILD_TIME}\` (Asia/Shanghai)
+          - Platform: \`linux/amd64\` (\`GOAMD64=v2\`, J4125)
+          - Build tags: \`with_gvisor with_ebpf\`
+
+          The bundled updater now points to \`${GITHUB_REPOSITORY}\`.
+          EOF
+
+          gh release create "${release_tag}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "${release_tag}" \
+            --notes-file notes.md \
+            --latest \
+            "dist/${package_name}" \
+            "dist/${CORE_NAME}" \
+            dist/version.txt \
+            dist/checksums.txt
