@@ -17,7 +17,6 @@ env:
   UPSTREAM_REPOSITORY: "Zephyruso/zashboard"
   CORE_RELEASE_REPOSITORY: "Hamster-Prime/mihomo-j4125"
   NODE_VERSION: "24"
-  PNPM_VERSION: "11.20.0"
   BUILD_REVISION: "1"
 
 jobs:
@@ -74,7 +73,6 @@ jobs:
         if: steps.resolve.outputs.skip != 'true'
         uses: pnpm/action-setup@v4
         with:
-          version: ${{ env.PNPM_VERSION }}
 
       - uses: actions/setup-node@v6
         if: steps.resolve.outputs.skip != 'true'
