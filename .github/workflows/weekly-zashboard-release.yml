@@ -1,0 +1,188 @@
+name: Weekly Zashboard Release
+
+on:
+  schedule:
+    # Monday 00:45 UTC = Monday 08:45 Asia/Shanghai.
+    - cron: "45 0 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weekly-zashboard-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: "Zephyruso/zashboard"
+  CORE_RELEASE_REPOSITORY: "Hamster-Prime/mihomo-j4125"
+  NODE_VERSION: "24"
+  PNPM_VERSION: "11.20.0"
+  BUILD_REVISION: "1"
+
+jobs:
+  weekly-zashboard:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout upstream Zashboard
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ env.UPSTREAM_REPOSITORY }}
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve latest upstream release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          upstream_tag="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq .tag_name)"
+          git checkout "$upstream_tag"
+
+          upstream_commit="$(git rev-parse HEAD)"
+          release_tag="${upstream_tag}-J4125"
+          zip_name="zashboard-${release_tag}.zip"
+
+          needs_update=true
+          if gh release view "${release_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            release_body="$(gh release view "${release_tag}" --repo "${GITHUB_REPOSITORY}" --json body --jq .body)"
+            if
+              grep -q "UPSTREAM_COMMIT=${upstream_commit}" <<<"${release_body}" &&
+              grep -q "BUILD_REVISION=${BUILD_REVISION}" <<<"${release_body}"
+            then
+              needs_update=false
+            fi
+          fi
+
+          if [ "${needs_update}" = "false" ]; then
+            echo "Release ${release_tag} already matches upstream commit ${upstream_commit}; skipping build." >&2
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=${upstream_tag}" >> "$GITHUB_OUTPUT"
+          echo "upstream_commit=${upstream_commit}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${release_tag}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${zip_name}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup pnpm
+        if: steps.resolve.outputs.skip != 'true'
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - uses: actions/setup-node@v6
+        if: steps.resolve.outputs.skip != 'true'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: pnpm
+
+      - name: Point mihomo release checks to this repository
+        if: steps.resolve.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sed -i "s|https://github.com/metacubex/mihomo|https://github.com/${CORE_RELEASE_REPOSITORY}|g" \
+            src/constant/index.ts
+          sed -i "s|https://api.github.com/repos/MetaCubeX/mihomo/releases/latest|https://api.github.com/repos/${CORE_RELEASE_REPOSITORY}/releases/latest|g" \
+            src/constant/index.ts
+
+          grep -Fq "url: 'https://github.com/${CORE_RELEASE_REPOSITORY}'" src/constant/index.ts
+          grep -Fq "check_update_url: 'https://api.github.com/repos/${CORE_RELEASE_REPOSITORY}/releases/latest'" src/constant/index.ts
+          if grep -R -F "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" src; then
+            echo "Unpatched MetaCubeX release URL remains" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        if: steps.resolve.outputs.skip != 'true'
+        shell: bash
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Zashboard
+        if: steps.resolve.outputs.skip != 'true'
+        shell: bash
+        run: pnpm run build
+
+      - name: Verify build
+        if: steps.resolve.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f dist/index.html
+          test -d dist/assets
+
+          if grep -R -F "https://api.github.com/repos/MetaCubeX/mihomo/releases/latest" dist; then
+            echo "Unpatched MetaCubeX release URL remains in build output" >&2
+            exit 1
+          fi
+          grep -R -F "https://api.github.com/repos/${CORE_RELEASE_REPOSITORY}/releases/latest" dist >/dev/null
+          grep -R -F "https://github.com/${CORE_RELEASE_REPOSITORY}" dist >/dev/null
+
+      - name: Package Zashboard
+        if: steps.resolve.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip_name="${{ steps.resolve.outputs.zip_name }}"
+
+          rm -f "${zip_name}"
+          (
+            cd dist
+            zip -q -r "../${zip_name}" .
+          )
+          unzip -t "${zip_name}" >/dev/null
+          sha256sum "${zip_name}" > checksums.txt
+
+      - name: Create prerelease
+        if: steps.resolve.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          upstream_tag="${{ steps.resolve.outputs.upstream_tag }}"
+          upstream_commit="${{ steps.resolve.outputs.upstream_commit }}"
+          release_tag="${{ steps.resolve.outputs.release_tag }}"
+          zip_name="${{ steps.resolve.outputs.zip_name }}"
+
+          cat > notes.md <<EOF
+          ## Patched Zashboard build
+
+          - Upstream release: \`${upstream_tag}\`
+          - Release tag: \`${release_tag}\`
+          - Upstream commit: \`${upstream_commit}\`
+          - Kernel release repository: \`${CORE_RELEASE_REPOSITORY}\`
+
+          The core update check now uses \`${CORE_RELEASE_REPOSITORY}\` instead of MetaCubeX/mihomo.
+          UPSTREAM_COMMIT=${upstream_commit}
+          BUILD_REVISION=${BUILD_REVISION}
+          EOF
+
+          if gh release view "${release_tag}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit "${release_tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${release_tag}" \
+              --notes-file notes.md \
+              --prerelease
+            gh release upload "${release_tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber \
+              "${zip_name}" \
+              checksums.txt
+          else
+            gh release create "${release_tag}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "${release_tag}" \
+              --notes-file notes.md \
+              --prerelease \
+              "${zip_name}" \
+              checksums.txt
+          fi
