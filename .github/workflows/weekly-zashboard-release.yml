@@ -17,7 +17,9 @@ env:
   UPSTREAM_REPOSITORY: "Zephyruso/zashboard"
   CORE_RELEASE_REPOSITORY: "Hamster-Prime/mihomo-j4125"
   NODE_VERSION: "24"
-  BUILD_REVISION: "1"
+  BUILD_REVISION: "2"
+  ROLLING_RELEASE_TAG: "Prerelease-Zashboard"
+  ROLLING_ZIP_NAME: "zashboard.zip"
 
 jobs:
   weekly-zashboard:
@@ -96,6 +98,49 @@ jobs:
             exit 1
           fi
 
+      - name: Point dashboard update check to rolling release
+        if: steps.resolve.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("src/assembly/version.ts")
+          source = path.read_text()
+          old = """  const { tag_name } = await fetchWithLocalCache<{ tag_name: string }>(
+              'https://api.github.com/repos/Zephyruso/zashboard/releases/latest',
+              zashboardVersion.value,
+            )
+
+            isUIUpdateAvailable.value = Boolean(tag_name && tag_name !== `v${zashboardVersion.value}`)
+          """
+          new = """  const response = await fetch(
+              'https://api.github.com/repos/Hamster-Prime/mihomo-j4125/releases/tags/Prerelease-Zashboard',
+            )
+            if (!response.ok) {
+              throw new Error(`Failed to fetch rolling Zashboard release: ${response.status}`)
+            }
+            const release = await response.json()
+            const match = /UPSTREAM_VERSION=([^\\r\\n]+)/.exec(release.body ?? '')
+            const upstreamVersion = match?.[1]
+
+            isUIUpdateAvailable.value = Boolean(
+              upstreamVersion && upstreamVersion !== `v${zashboardVersion.value}`,
+            )
+          """
+          if old not in source:
+              raise SystemExit("Expected Zashboard dashboard update block was not found")
+          path.write_text(source.replace(old, new))
+          PY
+
+          grep -Fq "releases/tags/Prerelease-Zashboard" src/assembly/version.ts
+          grep -Fq "UPSTREAM_VERSION=" src/assembly/version.ts
+          if grep -Fq "repos/Zephyruso/zashboard/releases/latest" src/assembly/version.ts; then
+            echo "Unpatched Zashboard dashboard update URL remains" >&2
+            exit 1
+          fi
+
       - name: Install dependencies
         if: steps.resolve.outputs.skip != 'true'
         shell: bash
@@ -120,6 +165,11 @@ jobs:
           fi
           grep -R -F "https://api.github.com/repos/${CORE_RELEASE_REPOSITORY}/releases/latest" dist >/dev/null
           grep -R -F "https://github.com/${CORE_RELEASE_REPOSITORY}" dist >/dev/null
+          if grep -R -F "repos/Zephyruso/zashboard/releases/latest" dist; then
+            echo "Unpatched Zashboard dashboard update URL remains in build output" >&2
+            exit 1
+          fi
+          grep -R -F "releases/tags/${ROLLING_RELEASE_TAG}" dist >/dev/null
 
       - name: Package Zashboard
         if: steps.resolve.outputs.skip != 'true'
@@ -127,6 +177,7 @@ jobs:
         run: |
           set -euo pipefail
           zip_name="${{ steps.resolve.outputs.zip_name }}"
+          upstream_tag="${{ steps.resolve.outputs.upstream_tag }}"
 
           rm -f "${zip_name}"
           (
@@ -134,6 +185,9 @@ jobs:
             zip -q -r "../${zip_name}" .
           )
           unzip -t "${zip_name}" >/dev/null
+          cp "${zip_name}" "${ROLLING_ZIP_NAME}"
+          printf '%s\n' "${upstream_tag}" > zashboard-version.txt
+          sha256sum "${ROLLING_ZIP_NAME}" zashboard-version.txt > rolling-checksums.txt
           sha256sum "${zip_name}" > checksums.txt
 
       - name: Create prerelease
@@ -147,6 +201,7 @@ jobs:
           upstream_commit="${{ steps.resolve.outputs.upstream_commit }}"
           release_tag="${{ steps.resolve.outputs.release_tag }}"
           zip_name="${{ steps.resolve.outputs.zip_name }}"
+          rolling_zip_name="${ROLLING_ZIP_NAME}"
 
           cat > notes.md <<EOF
           ## Patched Zashboard build
@@ -182,4 +237,48 @@ jobs:
               --prerelease \
               "${zip_name}" \
               checksums.txt
+          fi
+
+          cat > rolling-notes.md <<EOF
+          ## Rolling patched Zashboard build
+
+          - Upstream release: \`${upstream_tag}\`
+          - Upstream commit: \`${upstream_commit}\`
+          - Build revision: \`${BUILD_REVISION}\`
+          - Kernel release repository: \`${CORE_RELEASE_REPOSITORY}\`
+
+          Configure mihomo with:
+
+          \`\`\`yaml
+          external-ui-url: https://github.com/${GITHUB_REPOSITORY}/releases/download/${ROLLING_RELEASE_TAG}/${ROLLING_ZIP_NAME}
+          \`\`\`
+
+          UPSTREAM_VERSION=${upstream_tag}
+          UPSTREAM_COMMIT=${upstream_commit}
+          BUILD_REVISION=${BUILD_REVISION}
+          EOF
+
+          if gh release view "${ROLLING_RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release edit "${ROLLING_RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Rolling patched Zashboard" \
+              --notes-file rolling-notes.md \
+              --prerelease
+            gh release upload "${ROLLING_RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --clobber \
+              "${rolling_zip_name}" \
+              zashboard-version.txt \
+              rolling-checksums.txt
+          else
+            gh release create "${ROLLING_RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${GITHUB_SHA}" \
+              --title "Rolling patched Zashboard" \
+              --notes-file rolling-notes.md \
+              --prerelease \
+              "${rolling_zip_name}" \
+              zashboard-version.txt \
+              rolling-checksums.txt
           fi
